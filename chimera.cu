@@ -384,6 +384,7 @@ static DEV uint32_t csr_read(context_t *ns,uint32_t csr) {
 	return 0;
 }
 
+#ifdef CHIMERA_CPU
 static DEV uint32_t itype(uint32_t imm,uint32_t rs1,uint32_t f3,uint32_t rd,uint32_t op) {
 	return ((imm&0xfff)<<20)|(rs1<<15)|(f3<<12)|(rd<<7)|op;
 }
@@ -527,6 +528,111 @@ static DEV uint32_t decompress(uint32_t c) {
 	return 0;
 }
 
+#else
+static DEV __forceinline__ void execute_compact(context_t *ns,uint8_t *ro,uint8_t *mem,uint32_t c,uint32_t epc) {
+	auto &x=ns->cpu.x;
+	uint32_t q=c&3,f=c>>13,d=(c>>7)&31,t=(c>>2)&31;
+	uint32_t a=8+(d&7), b=8+(t&7), h=(c>>12)&1;
+	uint32_t sh=t|(h<<5), imm=sh-(h<<6), next=epc+2;
+	uint32_t u,v,addr;
+	int ok=1;
+	x[0]=0;
+	ns->cpu.pc=next;
+	if ((q==0||q==2)&&(f==2||f==6)) {
+		if (q==0) {
+			u=((c>>7)&56)|((c>>4)&4)|((c<<1)&64);
+			addr=x[a]+u;
+		} else if (f==2) {
+			if (!d) goto illegal;
+			b=d;
+			u=(h<<5)|((c>>2)&28)|((c<<4)&192);
+			addr=x[2]+u;
+		} else {
+			b=t;
+			u=((c>>7)&60)|((c>>1)&192);
+			addr=x[2]+u;
+		}
+		if (f==2) {
+			v=is_mmio(addr)?mmio_read(ns,addr):mem_read(ro,mem,addr,4,&ok);
+			if (ok) x[b]=v;
+			else trap(ns,CAUSE_LFAULT,addr,epc);
+		} else {
+			if (is_mmio(addr)) mmio_write(ns,addr,x[b]);
+			else mem_write(ns,ro,mem,addr,4,x[b],&ok);
+			if (!ok) trap(ns,CAUSE_SFAULT,addr,epc);
+		}
+		return;
+	}
+	if (q==1) {
+		switch (f) {
+		case 0:
+		case 2:
+			if (d) x[d]=(f==0?x[d]:0)+imm;
+			return;
+		case 1:
+		case 5:
+			u=(h<<11)|(((c>>11)&1)<<4)|(((c>>9)&3)<<8)|(((c>>8)&1)<<10)|
+				(((c>>7)&1)<<6)|((c<<1)&128)|((c>>2)&14)|((c<<3)&32);
+			if (f==1) x[1]=next;
+			ns->cpu.pc=epc+((u^2048)-2048);
+			return;
+		case 3:
+			if (d==2) {
+				u=(h<<9)|(((c>>6)&1)<<4)|(((c>>5)&1)<<6)|
+					(((c>>3)&3)<<7)|(((c>>2)&1)<<5);
+				if (!u) goto illegal;
+				x[2]+=((u^512)-512);
+			} else {
+				if (!imm||!d) goto illegal;
+				x[d]=imm<<12;
+			}
+			return;
+		case 4:
+			switch ((c>>10)&3) {
+			case 0: x[a]>>=t; return;
+			case 1: x[a]=h?x[a]>>t:(uint32_t)((int32_t)x[a]>>t); return;
+			case 2: x[a]&=imm; return;
+			}
+			if (h) goto illegal;
+			switch ((c>>5)&3) {
+			case 0: x[a]-=x[b]; return;
+			case 1: x[a]^=x[b]; return;
+			case 2: x[a]|=x[b]; return;
+			default: x[a]&=x[b]; return;
+			}
+		case 6:
+		case 7:
+			u=(h<<8)|((c>>7)&24)|((c<<1)&192)|((c>>2)&6)|((c<<3)&32);
+			if ((x[a]!=0)==(f==7)) ns->cpu.pc=epc+((u^256)-256);
+			return;
+		}
+	} else if (q==0&&f==0) {
+		u=((c>>4)&4)|((c>>2)&8)|((c>>7)&48)|((c>>1)&960);
+		if (!u) goto illegal;
+		x[b]=x[2]+u;
+		return;
+	} else if (q==2) {
+		if (f==0) {
+			if (d) x[d]<<=t;
+			return;
+		}
+		if (f==4) {
+			if (t) {
+				if (d) x[d]=(h?x[d]:0)+x[t];
+			} else if (d) {
+				ns->cpu.pc=x[d]&~1u;
+				if (h) x[1]=next;
+			} else if (h) trap(ns,CAUSE_BREAK,epc,epc);
+			else goto illegal;
+			return;
+		}
+	}
+illegal:
+	ns->cpu.pc=epc;
+	trap(ns,CAUSE_ILLEGAL,c,epc);
+}
+#endif
+
 static DEV void fetch_decode_execute(context_t *ns,uint8_t *ro,uint8_t *mem) {
 	uint32_t ir,op,rd,rs1,rs2,funct3,funct7,funct5;
 	uint32_t imm,addr,val,old,csr,epc,lo,hi,ilen;
@@ -560,12 +666,17 @@ static DEV void fetch_decode_execute(context_t *ns,uint8_t *ro,uint8_t *mem) {
 	}
 	ilen=4;
 	if ((lo&0x3)!=0x3) {
+#ifndef CHIMERA_CPU
+		execute_compact(ns,ro,mem,lo,epc);
+		return;
+#else
 		ilen=2;
 		ir=decompress(lo);
 		if (!ir) {
 			trap(ns,CAUSE_ILLEGAL,lo,epc);
 			return;
 		}
+#endif
 	}
 	op=ir&0x7f;
 	rd=(ir>>7)&0x1f;
@@ -989,6 +1100,7 @@ GLOBAL void __launch_bounds__(step_threads) chimera_step(ns_t *namespaces,uint8_
 }
 #endif
 
+#ifndef CHIMERA_CORE_ONLY
 static const char *status_name(uint32_t s) {
 	switch (s) {
 	case ST_RUNNING: return "running";
@@ -1236,10 +1348,15 @@ int main(int argc,char **argv) {
 			console_pump(&h_ns[0]);
 			cudaMemcpy(d_ns,h_ns,sizeof(ns_t),cudaMemcpyHostToDevice);
 			chimera_step<<<blocks,threads>>>(d_ns,d_ro,d_slices,n,chunk);
-			e=cudaDeviceSynchronize();
+			e=cudaGetLastError();
+			if (e==cudaSuccess) {
+				while ((e=cudaStreamQuery(0))==cudaErrorNotReady)
+					usleep(200);
+			}
 			if (e!=cudaSuccess) {
+				console_restore();
 				fprintf(stderr,"chimera: launch failed: %s\n",cudaGetErrorString(e));
-				break;
+				return 1;
 			}
 			cudaMemcpy(h_ns,d_ns,(size_t)n*sizeof(ns_t),cudaMemcpyDeviceToHost);
 			total+=chunk;
@@ -1270,3 +1387,4 @@ int main(int argc,char **argv) {
 	free(tmpl);
 	return 0;
 }
+#endif

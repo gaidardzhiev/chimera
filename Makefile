@@ -37,7 +37,13 @@ $(CPUBIN): chimera.cu
 $(MKDTB): tools/mkdtb.c
 	$(CPUCC) $(CPUCFLAGS) -o $@ $<
 
-clean:
-	rm -f $(BIN) $(CPUBIN) $(MKDTB)
+check-compact:
+	mkdir -p build
+	$(CPUCXX) -O2 -DCHIMERA_CPU -x c++ -c tests/compact_parity.cu -o build/compact_cpu.o
+	$(CC) -O2 -arch=$(ARCH) tests/compact_parity.cu build/compact_cpu.o -o build/compact_parity
+	./build/compact_parity
 
-.PHONY: all cpu clean
+clean:
+	rm -f $(BIN) $(CPUBIN) $(MKDTB) build/compact_cpu.o build/compact_parity
+
+.PHONY: all cpu check-compact clean

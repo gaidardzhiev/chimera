@@ -68,6 +68,12 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     regs = [0x53fd, uart, emit(7), 0x0385, i(0, 0, 45), emit(0), emit(7), ecall]
     check('compressed', image(*regs), b'\xff\0\0', chunk=1)
+    check('addi16sp', image(uart, 0x6109, emit(2), 0x6121, emit(2), ecall),
+          b'\x80\xc0', guests=5, chunk=1)
+    check('addi16sp-zero', image(0x6101), b'',
+          b'cause=2 addr=0x00006101 fault_pc=0x80000000')
+    check('compressed-break', image(0x9002), b'',
+          b'cause=3 addr=0x80000000 fault_pc=0x80000000')
     mem = [uart, ram, 0x89abd3b7, i(7, 7, -0x212)]
     for size, unsigned, off in [(0, 4, 4), (1, 5, 7), (2, 2, -1)]:
         mem += [store(7, 6, off, size)]
