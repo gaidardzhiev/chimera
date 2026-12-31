@@ -1169,7 +1169,7 @@ int main(int argc,char **argv) {
 		chimera_fill<<<n,256>>>(d_slices,d_ro,n);
 		if (cudaDeviceSynchronize()!=cudaSuccess)
 			die("slice fill failed");
-		threads=256;
+		threads=32;
 		blocks=(n+threads-1)/threads;
 		total=0;
 		live=1;
