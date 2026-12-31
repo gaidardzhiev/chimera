@@ -81,8 +81,7 @@
 #define ST_BUDGET 4
 #define ST_DETACH 5
 
-typedef struct {
-	uint32_t x[32];
+struct cpu_state_t {
 	uint32_t pc;
 	uint32_t mstatus;
 	uint32_t mie;
@@ -104,10 +103,13 @@ typedef struct {
 	uint32_t fault_addr;
 	uint32_t fault_pc;
 	uint64_t steps;
-} cpu_t;
+};
 
-typedef struct {
-	cpu_t cpu;
+struct cpu_t : cpu_state_t {
+	uint32_t x[32];
+};
+
+struct uart_state_t {
 	uint32_t in_head;
 	uint32_t in_tail;
 	uint32_t out_pos;
@@ -117,9 +119,35 @@ typedef struct {
 	uint32_t uart_scr;
 	uint32_t uart_dll;
 	uint32_t uart_dlm;
+};
+
+struct ns_t : uart_state_t {
+	cpu_t cpu;
 	uint8_t in[IN_SIZE];
 	uint8_t out[OUT_SIZE];
-} ns_t;
+};
+
+#ifdef CHIMERA_CPU
+typedef ns_t context_t;
+#else
+static constexpr uint32_t step_threads=4;
+
+struct block_regs_t {
+	uint32_t *lane;
+	DEV uint32_t &operator[](uint32_t r) {
+		return lane[r*step_threads];
+	}
+};
+
+struct active_cpu_t : cpu_state_t {
+	block_regs_t x;
+};
+
+struct context_t : uart_state_t {
+	active_cpu_t cpu;
+	uint8_t *in,*out;
+};
+#endif
 
 static DEV uint8_t *ram_ptr(uint8_t *ro,uint8_t *mem,uint32_t off) {
 	if (off<RO_SIZE)
@@ -152,7 +180,7 @@ static DEV uint32_t mem_read(uint8_t *ro,uint8_t *mem,uint32_t addr,uint32_t len
 	return v;
 }
 
-static DEV void mem_write(ns_t *ns,uint8_t *ro,uint8_t *mem,uint32_t addr,uint32_t len,uint32_t val,int *ok) {
+static DEV void mem_write(context_t *ns,uint8_t *ro,uint8_t *mem,uint32_t addr,uint32_t len,uint32_t val,int *ok) {
 	uint32_t off;
 	if (!ram_off(addr,len,&off)) {
 		*ok=0;
@@ -171,7 +199,7 @@ static DEV void mem_write(ns_t *ns,uint8_t *ro,uint8_t *mem,uint32_t addr,uint32
 	*ok=1;
 }
 
-static DEV uint32_t uart_irq(ns_t *ns) {
+static DEV uint32_t uart_irq(context_t *ns) {
 	if ((ns->uart_ier&0x01)&&ns->in_tail!=ns->in_head)
 		return 0x04;
 	if (ns->uart_ier&0x02)
@@ -179,7 +207,7 @@ static DEV uint32_t uart_irq(ns_t *ns) {
 	return 0x01;
 }
 
-static DEV uint32_t mmio_read(ns_t *ns,uint32_t addr) {
+static DEV uint32_t mmio_read(context_t *ns,uint32_t addr) {
 	uint32_t off;
 	if (addr>=UART_BASE&&addr<UART_BASE+UART_SIZE) {
 		off=addr-UART_BASE;
@@ -225,7 +253,7 @@ static DEV uint32_t mmio_read(ns_t *ns,uint32_t addr) {
 	return 0;
 }
 
-static DEV void mmio_write(ns_t *ns,uint32_t addr,uint32_t val) {
+static DEV void mmio_write(context_t *ns,uint32_t addr,uint32_t val) {
 	uint32_t off;
 	if (addr>=UART_BASE&&addr<UART_BASE+UART_SIZE) {
 		off=addr-UART_BASE;
@@ -276,7 +304,7 @@ static DEV int is_mmio(uint32_t addr) {
 		(addr>=CLINT_BASE&&addr<CLINT_BASE+CLINT_SIZE);
 }
 
-static DEV void device_tick(ns_t *ns) {
+static DEV void device_tick(context_t *ns) {
 	ns->cpu.mtime+=TIMER_QUANTUM;
 	if (ns->cpu.mtime>=ns->cpu.mtimecmp)
 		ns->cpu.mip|=MIE_MTI;
@@ -288,7 +316,7 @@ static DEV void device_tick(ns_t *ns) {
 		ns->cpu.mip&=~MIE_MEI;
 }
 
-static DEV void trap(ns_t *ns,uint32_t cause,uint32_t tval,uint32_t epc) {
+static DEV void trap(context_t *ns,uint32_t cause,uint32_t tval,uint32_t epc) {
 	uint32_t base;
 	if (!ns->cpu.mtvec) {
 		ns->cpu.done=1;
@@ -311,7 +339,7 @@ static DEV void trap(ns_t *ns,uint32_t cause,uint32_t tval,uint32_t epc) {
 		ns->cpu.pc=base;
 }
 
-static DEV void interrupt_check(ns_t *ns) {
+static DEV void interrupt_check(context_t *ns) {
 	uint32_t pending;
 	if (ns->cpu.priv==3&&!(ns->cpu.mstatus&0x8))
 		return;
@@ -326,7 +354,7 @@ static DEV void interrupt_check(ns_t *ns) {
 		trap(ns,0x80000007u,0,ns->cpu.pc);
 }
 
-static DEV void csr_write(ns_t *ns,uint32_t csr,uint32_t val) {
+static DEV void csr_write(context_t *ns,uint32_t csr,uint32_t val) {
 	switch (csr) {
 	case 0x300: ns->cpu.mstatus=val; break;
 	case 0x304: ns->cpu.mie=val; break;
@@ -339,7 +367,7 @@ static DEV void csr_write(ns_t *ns,uint32_t csr,uint32_t val) {
 	}
 }
 
-static DEV uint32_t csr_read(ns_t *ns,uint32_t csr) {
+static DEV uint32_t csr_read(context_t *ns,uint32_t csr) {
 	switch (csr) {
 	case 0x300: return ns->cpu.mstatus;
 	case 0x301: return (1u<<30)|(1u<<0)|(1u<<8)|(1u<<12);
@@ -499,7 +527,7 @@ static DEV uint32_t decompress(uint32_t c) {
 	return 0;
 }
 
-static DEV void fetch_decode_execute(ns_t *ns,uint8_t *ro,uint8_t *mem) {
+static DEV void fetch_decode_execute(context_t *ns,uint8_t *ro,uint8_t *mem) {
 	uint32_t ir,op,rd,rs1,rs2,funct3,funct7,funct5;
 	uint32_t imm,addr,val,old,csr,epc,lo,hi,ilen;
 	int32_t simm;
@@ -509,11 +537,28 @@ static DEV void fetch_decode_execute(ns_t *ns,uint8_t *ro,uint8_t *mem) {
 		trap(ns,CAUSE_IALIGN,epc,epc);
 		return;
 	}
-	lo=mem_read(ro,mem,epc,2,&ok);
-	if (!ok) {
-		trap(ns,CAUSE_IFAULT,epc,epc);
-		return;
+	uint32_t off;
+	if (((RAM_SIZE|RO_SIZE)&1u)==0&&ram_off(epc,4,&off)) {
+		const void *p=__builtin_assume_aligned(ram_ptr(ro,mem,off),2);
+		memcpy(&ir,p,sizeof(ir));
+		lo=ir&0xffffu;
+	} else {
+		lo=mem_read(ro,mem,epc,2,&ok);
+		if (!ok) {
+			trap(ns,CAUSE_IFAULT,epc,epc);
+			return;
+		}
+		ir=lo;
+		if ((lo&0x3)==0x3) {
+			hi=mem_read(ro,mem,epc+2,2,&ok);
+			if (!ok) {
+				trap(ns,CAUSE_IFAULT,epc,epc);
+				return;
+			}
+			ir|=hi<<16;
+		}
 	}
+	ilen=4;
 	if ((lo&0x3)!=0x3) {
 		ilen=2;
 		ir=decompress(lo);
@@ -521,14 +566,6 @@ static DEV void fetch_decode_execute(ns_t *ns,uint8_t *ro,uint8_t *mem) {
 			trap(ns,CAUSE_ILLEGAL,lo,epc);
 			return;
 		}
-	} else {
-		ilen=4;
-		hi=mem_read(ro,mem,epc+2,2,&ok);
-		if (!ok) {
-			trap(ns,CAUSE_IFAULT,epc,epc);
-			return;
-		}
-		ir=lo|(hi<<16);
 	}
 	op=ir&0x7f;
 	rd=(ir>>7)&0x1f;
@@ -903,32 +940,52 @@ static DEV void fetch_decode_execute(ns_t *ns,uint8_t *ro,uint8_t *mem) {
 	}
 }
 
-static DEV void run_slice(ns_t *ns,uint8_t *ro,uint8_t *mem,uint64_t budget) {
+static DEV void run_slice(context_t *ns,uint8_t *ro,uint8_t *mem,uint64_t budget) {
 	uint64_t i;
 	for (i=0;i<budget&&!ns->cpu.done;i++) {
 		device_tick(ns);
 		interrupt_check(ns);
 		fetch_decode_execute(ns,ro,mem);
-		ns->cpu.steps++;
 	}
+	ns->cpu.steps+=i;
 }
 
 #ifndef CHIMERA_CPU
 GLOBAL void chimera_fill(uint8_t *slices,const uint8_t *tmpl,uint32_t n) {
-	uint32_t i;
-	uint8_t *d;
 	if (blockIdx.x>=n)
 		return;
-	d=slices+(size_t)blockIdx.x*SLICE_SIZE;
-	for (i=threadIdx.x;i<SLICE_SIZE;i+=blockDim.x)
-		d[i]=tmpl[RO_SIZE+i];
+	uint8_t *d=slices+(size_t)blockIdx.x*SLICE_SIZE;
+	const uint8_t *s=tmpl+RO_SIZE;
+	size_t i=(size_t)blockIdx.y*blockDim.x+threadIdx.x;
+	size_t stride=(size_t)gridDim.y*blockDim.x;
+	if (((RO_SIZE|SLICE_SIZE)&15u)==0) {
+		for (;i<SLICE_SIZE/16;i+=stride)
+			memcpy(__builtin_assume_aligned(d+16*i,16),__builtin_assume_aligned(s+16*i,16),16);
+	} else {
+		for (;i<SLICE_SIZE;i+=stride)
+			d[i]=s[i];
+	}
 }
 
-GLOBAL void chimera_step(ns_t *namespaces,uint8_t *ro,uint8_t *slices,uint32_t n,uint64_t budget) {
+GLOBAL void __launch_bounds__(step_threads) chimera_step(ns_t *namespaces,uint8_t *ro,uint8_t *slices,uint32_t n,uint64_t budget) {
 	uint32_t tid=blockIdx.x*blockDim.x+threadIdx.x;
 	if (tid>=n)
 		return;
-	run_slice(&namespaces[tid],ro,slices+(size_t)tid*SLICE_SIZE,budget);
+	__shared__ uint32_t regs[32*step_threads];
+	ns_t &state=namespaces[tid];
+	context_t ctx;
+	static_cast<cpu_state_t &>(ctx.cpu)=state.cpu;
+	static_cast<uart_state_t &>(ctx)=state;
+	ctx.cpu.x.lane=regs+threadIdx.x;
+	ctx.in=state.in;
+	ctx.out=state.out;
+	for (uint32_t r=0;r<32;r++)
+		ctx.cpu.x[r]=state.cpu.x[r];
+	run_slice(&ctx,ro,slices+(size_t)tid*SLICE_SIZE,budget);
+	static_cast<cpu_state_t &>(state.cpu)=ctx.cpu;
+	static_cast<uart_state_t &>(state)=ctx;
+	for (uint32_t r=0;r<32;r++)
+		state.cpu.x[r]=ctx.cpu.x[r];
 }
 #endif
 
@@ -1166,10 +1223,10 @@ int main(int argc,char **argv) {
 			die("cudaMalloc ns failed");
 		cudaMemcpy(d_ro,tmpl,RAM_SIZE,cudaMemcpyHostToDevice);
 		cudaMemcpy(d_ns,h_ns,(size_t)n*sizeof(ns_t),cudaMemcpyHostToDevice);
-		chimera_fill<<<n,256>>>(d_slices,d_ro,n);
+		chimera_fill<<<dim3(n,256),256>>>(d_slices,d_ro,n);
 		if (cudaDeviceSynchronize()!=cudaSuccess)
 			die("slice fill failed");
-		threads=32;
+		threads=step_threads;
 		blocks=(n+threads-1)/threads;
 		total=0;
 		live=1;
